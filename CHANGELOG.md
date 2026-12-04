@@ -2,6 +2,12 @@
 
 ## 0.1.0 - Unreleased
 
+- Add optional per-call `fast_mode` for explicitly selected Opus models, off by default; preserve isolation and model/effort settings, reject non-Opus fast requests before launch, and report the requested mode without claiming verified activation or speed. Document separate usage-credit billing.
+
+- Support a persistent Opus-only fast-mode default through `CLAUDE_OPUS_FAST_MODE`, with explicit per-call overrides and normal speed for other or unspecified models.
+
+- Return bounded, session-correlated usage-limit warnings and supplied reset times; preserve terminal stopping conditions and failed-call fast-mode notices while distinguishing rate/billing failures from successful fallback and keeping assessment rejection, raw-error privacy and existing failure/cleanup diagnostics.
+
 - Refresh the locked Hono and Hono Node server dependencies to patched compatible releases, clearing dependency audit findings without changing the MCP SDK or CI security gates.
 
 - Raise the complete prompt allowance to 2,000,000 UTF-8 bytes and the bounded MCP stdin buffer to 16 MiB for JSON escaping; align consultation guidance and validate Unicode, escaped input and transport overflow while retaining output limits, deadlines, settings verification and explicit coverage limitations.

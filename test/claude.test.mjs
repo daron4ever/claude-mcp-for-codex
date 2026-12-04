@@ -48,6 +48,19 @@ test("optional configured model and effort defaults validate without echoing inv
   }
 });
 
+test("configured Opus fast-mode preference accepts only explicit boolean strings", () => {
+  for (const [raw, expected] of [["true", true], ["false", false]]) {
+    assert.equal(readConfig({ CLAUDE_OPUS_FAST_MODE: raw }).defaultOpusFastMode, expected);
+  }
+  for (const value of ["", "TRUE", "1", "0", true, "synthetic-sensitive"]) {
+    assert.throws(() => readConfig({ CLAUDE_OPUS_FAST_MODE: value }), error => {
+      assert.match(error.message, /CLAUDE_OPUS_FAST_MODE must be true or false/);
+      assert.doesNotMatch(error.message, /synthetic-sensitive/);
+      return true;
+    });
+  }
+});
+
 test("tool input limits UTF-8 bytes and rejects empty prompts and flag-like models", () => {
   for (const prompt of ["", " \n\t", "x".repeat(2_000_001), "한".repeat(666_667),
     "🌱".repeat(500_000) + "x"]) {
@@ -106,7 +119,7 @@ test("launches consultation mode with customizations, tools, MCP and persistence
   assert.equal(flag("--permission-mode"), "default");
   assert.equal(flag("--setting-sources"), "");
   assert.deepEqual(JSON.parse(flag("--mcp-config")), { mcpServers: {} });
-  assert.deepEqual(JSON.parse(flag("--settings")), { disableAllHooks: true });
+  assert.deepEqual(JSON.parse(flag("--settings")), { disableAllHooks: true, fastMode: false });
   assert.equal(inspected.skipHistory, "1");
   assert.equal(flag("--input-format"), "stream-json");
   assert.equal(flag("--output-format"), "stream-json");
@@ -115,6 +128,98 @@ test("launches consultation mode with customizations, tools, MCP and persistence
   assert.equal(inspected.initialized, 1);
   assert.equal(inspected.userMessages, 1);
   assert.equal(inspected.settingsReads, 1);
+});
+
+test("Opus fast mode is opt-in and stays isolated across concurrent calls", async t => {
+  const { binary } = await fixture(t);
+  const runner = makeRunner(t, binary);
+  const cases = [
+    { model: "opus" },
+    { model: "opus", fast_mode: false },
+    { model: "opus", fast_mode: true },
+    { model: "claude-opus-5-5", fast_mode: true },
+    { model: "claude-opus-5-5-20261101", fast_mode: true },
+    { model: "fable", fast_mode: false },
+  ];
+  const results = await Promise.all(cases.map(input => runner.run({
+    prompt: JSON.stringify({ scenario: "inspect" }), effort: "xhigh", ...input,
+  }, signal())));
+  results.forEach((result, index) => {
+    const input = cases[index];
+    const inspected = JSON.parse(result.answer);
+    const flag = name => inspected.args[inspected.args.indexOf(name) + 1];
+    assert.deepEqual(JSON.parse(flag("--settings")), {
+      disableAllHooks: true, fastMode: input.fast_mode ?? false,
+    });
+    assert.equal(inspected.args.filter(arg => arg === "--settings").length, 1);
+    assert.equal(flag("--model"), input.model);
+    assert.equal(flag("--effort"), "xhigh");
+    assert.equal(flag("--tools"), "");
+    assert.equal(flag("--disallowedTools"), "*");
+    assert.equal(result.metadata.requestedFastMode, input.fast_mode ?? false);
+    assert.equal(result.metadata.requestedModel, input.model);
+    assert.equal(result.metadata.requestedEffort, "xhigh");
+    assert.equal(inspected.userMessages, 1);
+  });
+});
+
+test("fast mode validates boolean input and explicit Opus selection before spawn", async t => {
+  const { directory } = await fixture(t);
+  const runner = makeRunner(t, resolve(directory, "missing"));
+  for (const fast_mode of ["true", "false", 1, 0, null, {}, []]) {
+    await assert.rejects(runner.run({ prompt: "hi", model: "opus", fast_mode }, signal()),
+      { name: "ZodError" });
+  }
+  for (const model of [undefined, "fable", "sonnet", "haiku", "best",
+    "opusplan", "claude-fable-5-2", "claude-opus-5-5-extra", "opus:other"]) {
+    await assert.rejects(runner.run({ prompt: "hi", model, fast_mode: true }, signal()),
+      /Fast mode requires model="opus"/);
+  }
+});
+
+test("fast mode checks the selected model after configured defaults and argument overrides", async t => {
+  const { binary } = await fixture(t);
+  for (const defaultModel of ["opus", "fable"]) {
+    const runner = new ClaudeRunner({ binary, timeoutMs: 5_000, defaultModel });
+    t.after(() => runner.close());
+    const result = await runner.run({ prompt: "hi", fast_mode: true,
+      ...(defaultModel === "opus" ? {} : { model: "opus" }),
+    }, signal());
+    assert.equal(result.metadata.requestedFastMode, true);
+    assert.equal(result.metadata.requestedModel, "opus");
+    await assert.rejects(runner.run({ prompt: "hi", model: "fable", fast_mode: true }, signal()),
+      /Fast mode requires model="opus"/);
+    if (defaultModel === "fable") {
+      await assert.rejects(runner.run({ prompt: "hi", fast_mode: true }, signal()),
+        /Fast mode requires model="opus"/);
+    }
+  }
+});
+
+test("persistent Opus default respects per-call overrides and leaves other models normal", async t => {
+  const { binary } = await fixture(t);
+  for (const defaultModel of [undefined, "opus", "fable"]) {
+    const runner = new ClaudeRunner({ binary, timeoutMs: 5_000,
+      defaultModel, defaultOpusFastMode: true });
+    t.after(() => runner.close());
+    const cases = [{}, { model: "opus" }, { model: "claude-opus-5-5" },
+      { model: "fable" }, { model: "opus", fast_mode: false }];
+    const results = await Promise.all(cases.map(input => runner.run({
+      prompt: JSON.stringify({ scenario: "inspect" }), ...input,
+    }, signal())));
+    results.forEach((result, index) => {
+      const input = cases[index];
+      const model = input.model ?? defaultModel;
+      const expected = input.fast_mode ?? (model === "opus" || model === "claude-opus-5-5");
+      const inspected = JSON.parse(result.answer);
+      const flag = name => inspected.args[inspected.args.indexOf(name) + 1];
+      assert.equal(JSON.parse(flag("--settings")).fastMode, expected);
+      assert.equal(result.metadata.requestedFastMode, expected);
+      assert.equal(result.metadata.requestedModel, model ?? null);
+    });
+    await assert.rejects(runner.run({ prompt: "hi", model: "fable", fast_mode: true }, signal()),
+      /Fast mode requires model="opus"/);
+  }
 });
 
 test("concurrent effort selections stay per call and omission delegates to Claude", async (t) => {

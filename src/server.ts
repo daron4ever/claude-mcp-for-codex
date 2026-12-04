@@ -20,6 +20,8 @@ export function createServer(config: Config): {
         "Claude receives only the supplied prompt and cannot use tools. " +
         "For reviews, return findings and recommendations; Codex handles code changes. " +
         "Pass model/effort from applicable AGENTS.md guidance to override configured defaults. " +
+        "Fast mode is an Opus-only opt-in that may incur additional usage-credit charges. " +
+        "Fast mode metadata records the request, not verified activation. " +
         "Successful calls include requested settings, aggregate model IDs and " +
         "answer-correlated CLI-applied settings evidence. Verification flags cover " +
         "only CLI-applied session settings, not provider attestation or reasoning allocation. " +
@@ -53,6 +55,9 @@ export function createServer(config: Config): {
             { type: "text", text: "Claude execution metadata (CLI-applied settings " +
               result.metadata.settingsEvidence.status + "; provider attestation unavailable):\n" +
               JSON.stringify(result.metadata) },
+            ...(result.metadata.warnings?.map(warning => ({
+              type: "text" as const, text: "Claude warning: " + warning.message,
+            })) ?? []),
           ],
           structuredContent: result,
         };
@@ -64,6 +69,12 @@ export function createServer(config: Config): {
         const content = [message];
         if (error instanceof ClaudeExecutionError) {
           const diagnostics = error.diagnostics;
+          if (diagnostics.usageLimitWarning !== undefined) {
+            message.text += "\nClaude usage warning: " + diagnostics.usageLimitWarning.message;
+          }
+          if (diagnostics.fastModeWarning !== undefined) {
+            message.text += "\nClaude fast-mode warning: " + diagnostics.fastModeWarning.message;
+          }
           message.text += "\n" + progressMessage(diagnostics) +
             ` exit=${diagnostics.exitObserved ? "yes" : "no"}` +
             ` close=${diagnostics.closeObserved ? "yes" : "no"}` +

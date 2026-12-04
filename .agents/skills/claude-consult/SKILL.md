@@ -31,6 +31,18 @@ as part of a consultation without authorization.
   applicable project guidance, then configured defaults, then Claude runtime
   defaults. Pass selected argument values explicitly; omit unset fields. Never
   guess a highest-version model ID, downgrade effort or infer applied settings.
+- Pass `fast_mode: true` only when the user explicitly opts into additional
+  usage-credit charges and the selected model is `opus` or a numeric versioned
+  Opus ID. An omitted value uses the configured `CLAUDE_OPUS_FAST_MODE` preference
+  only for a selected Opus model; otherwise it requests normal speed. Explicit
+  `false` disables fast mode for one call. Non-Opus or unspecified models cannot
+  explicitly request fast mode. `requestedFastMode` records only
+  the request, not verified activation; model/effort verification does not cover it.
+- Surface any returned `metadata.warnings` or failure `usageLimitWarning` /
+  `fastModeWarning`, including a supplied reset time. Distinguish a failed
+  assessment from a successful answer
+  with a fast-mode availability warning; never retry or enable usage credits
+  automatically. Missing structured evidence cannot establish exhausted credits.
 
 ## Prepare current context
 
