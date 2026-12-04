@@ -4,11 +4,11 @@ import { NativeProtocol, NativeProtocolError, outputSchema } from "../dist/nativ
 
 const settings = { model: "claude-opus-5-5", effort: "high" };
 const sessionId = "synthetic-sensitive-session";
-function conversation({ model = "opus", effort = "high" } = {}) {
+function conversation({ model = "opus", effort = "high", fastMode = false } = {}) {
   const sent = [];
   let eof = 0;
   const protocol = new NativeProtocol("literal synthetic prompt", model, effort,
-    frame => sent.push(frame), () => { eof++; });
+    frame => sent.push(frame), () => { eof++; }, fastMode);
   const reply = (payload, subtype = "success") => protocol.receive({
     type: "control_response", response: {
       request_id: sent.at(-1).request_id, subtype, response: payload,
@@ -33,6 +33,7 @@ function answer(c, options = {}) {
     result: "answer", session_id: options.resultSession ?? sessionId,
     effectiveModelVerified: true, effectiveEffortVerified: true,
     modelUsage: { "claude-haiku-4-5": { secret: "synthetic-sensitive-usage" } },
+    ...options.resultFields,
   });
 }
 function run({ before = { applied: settings }, after = { applied: settings },
@@ -67,8 +68,8 @@ function assistantError(error = "rate_limit", fields = {}) {
     message: { role: "assistant", model: "<synthetic>",
       content: [{ type: "text", text: "synthetic-sensitive-error-body" }] }, ...fields };
 }
-function declaredFailure(frames = [], fields = {}, { init = true } = {}) {
-  const c = conversation(); c.reply({}); c.reply({ applied: settings });
+function declaredFailure(frames = [], fields = {}, { init = true, fastMode = false } = {}) {
+  const c = conversation({ fastMode }); c.reply({}); c.reply({ applied: settings });
   if (init) c.protocol.receive({ type: "system", subtype: "init", session_id: sessionId });
   for (const frame of frames) c.protocol.receive(frame);
   let failure;
@@ -85,6 +86,163 @@ function declaredFailure(frames = [], fields = {}, { init = true } = {}) {
   assert.equal(c.eof(), 0);
   return failure;
 }
+
+function limitEvent(info, session = sessionId) {
+  return { type: "rate_limit_event", session_id: session, rate_limit_info: info };
+}
+
+test("usage-limit errors show credits and supplied reset time without account details", () => {
+  const failure = declaredFailure([limitEvent({ status: "rejected", errorCode: "credits_required",
+    resetsAt: 2_000_000_000, canUserPurchaseCredits: "synthetic-sensitive",
+    hasChargeableSavedPaymentMethod: "synthetic-sensitive", secret: "synthetic-sensitive" }),
+  assistantError()], { api_error_status: 429 });
+  assert.match(failure.details.usageLimitWarning.message, /included usage is exhausted/);
+  assert.match(failure.message, /No assessment was returned/);
+  assert.match(failure.details.usageLimitWarning.message, /2033-05-18T03:33:20.000Z/);
+  assert.deepEqual(failure.details.usageLimitWarning, {
+    code: "usage_credits_required", resetsAt: 2_000_000_000,
+    message: "Claude reports that included usage is exhausted and usage credits are required. " +
+      "No assessment was returned. CLI-reported reset: 2033-05-18T03:33:20.000Z.",
+  });
+  assert.doesNotMatch(JSON.stringify(failure), /canUserPurchaseCredits|PaymentMethod|secret/);
+});
+
+test("usage-limit projection rejects malformed data and unrelated sessions", () => {
+  for (const frame of [limitEvent({ status: "rejected", errorCode: "credits_required" }, "other"),
+    limitEvent({ status: "synthetic-sensitive" }), limitEvent(null)]) {
+    const failure = declaredFailure([frame]);
+    assert.equal(failure.details.usageLimitWarning, undefined);
+  }
+  for (const resetsAt of [undefined, null, -1, "2000000000", 1.5, Infinity, 2_000_000_000_000]) {
+    const failure = declaredFailure([limitEvent({ status: "rejected", resetsAt,
+      errorCode: "synthetic-sensitive" })]);
+    assert.equal(failure.details.usageLimitWarning.code, "usage_limit");
+    assert.equal(failure.details.usageLimitWarning.resetsAt, null);
+    assert.doesNotMatch(failure.message, /CLI-reported reset/);
+  }
+});
+
+test("explicit permitted usage updates and successful terminal results supersede rejections", () => {
+  const rejection = limitEvent({ status: "rejected", errorCode: "credits_required" });
+  const failure = declaredFailure([rejection, limitEvent({ status: "allowed" })]);
+  assert.equal(failure.details.usageLimitWarning, undefined);
+  const approaching = declaredFailure([rejection, limitEvent({ status: "allowed_warning" })]);
+  assert.equal(approaching.details.usageLimitWarning.code, "usage_limit_warning");
+  assert.doesNotMatch(approaching.details.usageLimitWarning.message, /credits are required/);
+  const c = conversation(); c.reply({}); c.reply({ applied: settings });
+  c.protocol.receive({ type: "system", subtype: "init", session_id: sessionId });
+  c.protocol.receive(rejection);
+  answer(c, { omitInit: true }); c.reply({ applied: settings });
+  assert.equal(c.protocol.complete().metadata.warnings, undefined);
+  assert.equal(c.protocol.usageLimitWarning(), undefined);
+});
+
+test("successful terminal results supersede rejection without a later assistant text frame", () => {
+  for (const precedingAssistant of [true, false]) {
+    const c = conversation({ fastMode: true }); c.reply({}); c.reply({ applied: settings });
+    c.protocol.receive({ type: "system", subtype: "init", session_id: sessionId });
+    if (precedingAssistant) c.protocol.receive({ type: "assistant", parent_tool_use_id: null,
+      session_id: sessionId, message: { role: "assistant", model: settings.model,
+        content: [{ type: "text", text: "recovered answer" }] } });
+    c.protocol.receive(limitEvent({ status: "rejected", errorCode: "credits_required" }));
+    answer(c, { omitInit: true, omitAssistant: true,
+      resultFields: { fast_mode_state: "cooldown" } });
+    c.reply({ applied: settings });
+    const result = c.protocol.complete();
+    assert.equal(result.answer, "answer");
+    assert.deepEqual(result.metadata.warnings.map(x => x.code), ["fast_mode_cooldown"]);
+    assert.equal(c.protocol.usageLimitWarning(), undefined);
+  }
+});
+
+test("approaching usage limit warns without rejecting a completed assessment", () => {
+  const c = conversation(); c.reply({}); c.reply({ applied: settings });
+  c.protocol.receive({ type: "system", subtype: "init", session_id: sessionId });
+  c.protocol.receive(limitEvent({ status: "allowed_warning", resetsAt: 2_000_000_000 }));
+  answer(c, { omitInit: true }); c.reply({ applied: settings });
+  const result = c.protocol.complete();
+  assert.equal(result.answer, "answer");
+  assert.equal(result.metadata.warnings[0].code, "usage_limit_warning");
+  assert.match(result.metadata.warnings[0].message, /An assessment was returned/);
+  assert.equal(outputSchema.safeParse(result).success, true);
+});
+
+test("fast-mode fallback reports safe notices without claiming fast execution", () => {
+  for (const fields of [{ fast_mode_state: "cooldown" },
+    { fast_mode_state: "off", fast_mode_disabled_reason: "extra_usage_disabled" },
+    { fast_mode_state: "off", fast_mode_disabled_reason: "synthetic-sensitive" }]) {
+    const c = conversation({ fastMode: true }); c.reply({}); c.reply({ applied: settings });
+    answer(c, { resultFields: fields }); c.reply({ applied: settings });
+    const result = c.protocol.complete();
+    assert.equal(result.answer, "answer");
+    assert.equal(result.metadata.requestedFastMode, true);
+    assert.equal(result.metadata.warnings[0].code,
+      fields.fast_mode_state === "cooldown" ? "fast_mode_cooldown" : "fast_mode_unavailable");
+    assert.doesNotMatch(JSON.stringify(result), /synthetic-sensitive/);
+  }
+  const result = run({ resultFields: { fast_mode_state: "cooldown" } });
+  assert.equal(result.metadata.warnings, undefined);
+});
+
+test("terminal rate and billing errors produce distinct human-readable messages", () => {
+  assert.match(declaredFailure([assistantError()], { api_error_status: 429 }).message,
+    /Claude reported a rate limit/);
+  assert.match(declaredFailure([assistantError("billing_error")]).message,
+    /Claude reported a billing error/);
+  assert.doesNotMatch(declaredFailure([assistantError("billing_error")]).message,
+    /included usage is exhausted/);
+  const failure = declaredFailure([limitEvent({ status: "allowed_warning" }),
+    assistantError("billing_error")]);
+  assert.match(failure.details.usageLimitWarning.message, /approaching usage limit/);
+  assert.match(failure.message, /Claude reported a billing error/);
+});
+
+test("terminal HTTP status takes priority over differing preceding API categories", () => {
+  for (const category of ["rate_limit", "billing_error"]) {
+    for (const status of [undefined, null, 401, 402, 429, 500, 529]) {
+      const fields = status === undefined ? {} : { api_error_status: status };
+      const failure = declaredFailure([assistantError(category)], fields);
+      assert.equal(failure.details.cliApiErrorStatus, status ?? null);
+      assert.equal(failure.details.cliPrecedingAssistantError, category);
+      if (status === 429) assert.match(failure.message, /^Claude reported a rate limit/);
+      else if (typeof status === "number") {
+        assert.ok(failure.message.startsWith(`Claude reported an API error (HTTP ${status}).`));
+      } else assert.match(failure.message, category === "rate_limit" ?
+        /^Claude reported a rate limit/ : /^Claude reported a billing error/);
+    }
+  }
+});
+
+test("declared stopping conditions stay primary ahead of preceding assistant errors", () => {
+  for (const subtype of ["error_max_turns", "error_during_execution", "error_max_budget_usd"]) {
+    for (const category of ["rate_limit", "billing_error"]) {
+      const failure = declaredFailure([assistantError(category)], { subtype });
+      assert.ok(failure.message.startsWith(`Claude Code reported an unsuccessful result (${subtype}).`));
+      assert.equal(failure.details.cliPrecedingAssistantError, category);
+      assert.equal(failure.details.cliResultSubtype, subtype);
+    }
+  }
+});
+
+test("failed fast results preserve availability without claiming an assessment", () => {
+  for (const fields of [{ fast_mode_state: "cooldown" },
+    { fast_mode_state: "off", fast_mode_disabled_reason: "extra_usage_disabled" }]) {
+    const failure = declaredFailure([], fields, { fastMode: true });
+    assert.match(failure.details.fastModeWarning.message, /No assessment was returned/);
+    assert.doesNotMatch(failure.details.fastModeWarning.message, /An assessment was returned/);
+  }
+  const foreign = declaredFailure([], { fast_mode_state: "cooldown", session_id: "other" },
+    { fastMode: true });
+  assert.equal(foreign.details.fastModeWarning, undefined);
+  const normal = declaredFailure([], { fast_mode_state: "cooldown" });
+  assert.equal(normal.details.fastModeWarning, undefined);
+});
+
+test("foreign terminal HTTP status remains diagnostic without a current-call rate-limit label", () => {
+  const failure = declaredFailure([], { session_id: "other-session", api_error_status: 429 });
+  assert.equal(failure.details.cliApiErrorStatus, 429);
+  assert.doesNotMatch(failure.message, /Claude reported a rate limit/);
+});
 
 test("declared errors expose correlated category and terminal status without raw error bodies", () => {
   const failure = declaredFailure([assistantError()], { api_error_status: 429 });

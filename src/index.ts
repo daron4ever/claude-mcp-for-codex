@@ -33,8 +33,8 @@ async function main(): Promise<void> {
 main().catch(() => {
   console.error(
     "Could not start claude-mcp-for-codex. Use macOS/Linux and check " +
-      "CLAUDE_BIN, CLAUDE_TIMEOUT_MS, CLAUDE_DEFAULT_MODEL, and " +
-      "CLAUDE_DEFAULT_EFFORT configuration.",
+      "CLAUDE_BIN, CLAUDE_TIMEOUT_MS, CLAUDE_DEFAULT_MODEL, " +
+      "CLAUDE_DEFAULT_EFFORT, and CLAUDE_OPUS_FAST_MODE configuration.",
   );
   process.exitCode = 1;
 });

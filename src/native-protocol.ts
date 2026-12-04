@@ -10,6 +10,21 @@ type Applied = z.infer<typeof appliedSchema>;
 type Readback = { status: "available"; settings: Applied } |
   { status: "unavailable" | "invalid"; settings: null };
 
+const resetTimeSchema = z.number().int().min(0).max(253_402_300_799);
+const warningSchema = z.object({
+  code: z.enum(["usage_limit", "usage_credits_required", "usage_limit_warning",
+    "rate_limit", "billing_error", "fast_mode_unavailable", "fast_mode_cooldown"]),
+  message: z.string().min(1).max(512),
+  resetsAt: resetTimeSchema.nullable(),
+});
+type ClaudeWarning = z.infer<typeof warningSchema>;
+const limitStatusSchema = z.enum(["allowed", "allowed_warning", "rejected"]);
+type LimitInfo = { status: z.infer<typeof limitStatusSchema>; creditsRequired: boolean;
+  resetsAt: number | null; session: string };
+const fastModeReasonSchema = z.enum(["free", "preference", "extra_usage_disabled",
+  "network_error", "unknown", "not_first_party", "disabled_by_env", "model_not_allowed",
+  "sdk_opt_in_required", "pending"]);
+
 export const outputSchema = z.object({
   answer: z.string().min(1),
   metadata: z.object({
@@ -17,6 +32,10 @@ export const outputSchema = z.object({
       .describe("Model passed to the CLI; null delegates to the CLI default."),
     requestedEffort: effortSchema.nullable()
       .describe("Effort passed to the CLI; null delegates to the CLI default."),
+    requestedFastMode: z.boolean()
+      .describe("Fast mode requested in CLI settings, not verified activation or speed."),
+    warnings: z.array(warningSchema).max(2).optional()
+      .describe("Sanitized CLI usage-limit or fast-mode notices; a successful answer remains valid."),
     cliReportedModelIds: z.array(reportedModelIdSchema).max(16)
       .describe("Aggregate modelUsage keys, which may include auxiliary models."),
     modelUsageStatus: z.enum(["reported", "unavailable", "invalid"]),
@@ -64,12 +83,15 @@ export type CliErrorEvidence = {
   cliApiErrorStatusState: "reported" | "explicit_null" | "missing" | "invalid" | "not_applicable";
   cliPrecedingAssistantError: CliAssistantError | null;
   cliPrecedingAssistantErrorState: AssistantErrorState | "not_applicable";
+  usageLimitWarning?: ClaudeWarning;
+  fastModeWarning?: ClaudeWarning;
 };
 export type InvalidResultReason = "invalid_utf8" | "invalid_json" | "invalid_frame" |
   "invalid_result_shape" | "cli_error_result" | "incomplete_frame" | "unexpected_exception";
 export type ResultFailureDetails = {
   failureReason: InvalidResultReason;
   cliResultSubtype: CliResultSubtype | null;
+  suppressUsageLimitWarning?: boolean;
 } & Partial<CliErrorEvidence>;
 
 export class NativeProtocolError extends Error {
@@ -153,7 +175,10 @@ export class NativeProtocol {
     answer: string;
     modelIds: string[];
     modelUsageStatus: ClaudeResult["metadata"]["modelUsageStatus"];
+    warnings: ClaudeWarning[];
   } | undefined;
+  private limitInfo: LimitInfo | undefined;
+  private fastFailureWarning: ClaudeWarning | undefined;
 
   constructor(
     private readonly prompt: string,
@@ -161,6 +186,7 @@ export class NativeProtocol {
     private readonly effort: z.infer<typeof effortSchema> | undefined,
     private readonly send: (frame: Record<string, unknown>) => void,
     private readonly endInput: () => void,
+    private readonly fastMode = false,
   ) {}
 
   start(): void {
@@ -187,6 +213,79 @@ export class NativeProtocol {
   private clearAssistantError(state: AssistantErrorState): void {
     this.precedingAssistantError = null;
     this.precedingAssistantErrorState = state;
+  }
+
+  private observeLimit(frame: Record<string, unknown>): void {
+    if (this.phase !== "inference") return;
+    const session = sessionSchema.safeParse(frame.session_id);
+    if (!session.success || this.systemSession !== undefined && session.data !== this.systemSession) return;
+    const info = recordSchema.safeParse(frame.rate_limit_info);
+    const status = limitStatusSchema.safeParse(info.success ? info.data.status : undefined);
+    if (!info.success || !status.success) {
+      if (this.limitInfo?.session === session.data) this.limitInfo = undefined;
+      return;
+    }
+    const reset = resetTimeSchema.safeParse(info.data.resetsAt);
+    this.limitInfo = {
+      session: session.data, status: status.data,
+      creditsRequired: status.data === "rejected" && info.data.errorCode === "credits_required",
+      resetsAt: reset.success ? reset.data : null,
+    };
+  }
+
+  private limitWarning(session: unknown, succeeded: boolean): ClaudeWarning | undefined {
+    const info = this.limitInfo;
+    if (info === undefined || info.status === "allowed" || info.session !== this.systemSession ||
+      session !== info.session) return;
+    const code = info.status === "allowed_warning" ? "usage_limit_warning" :
+      info.creditsRequired ? "usage_credits_required" : "usage_limit";
+    const notice = info.status === "allowed_warning" ? "Claude reports an approaching usage limit." :
+      info.creditsRequired ? "Claude reports that included usage is exhausted and usage credits are required." :
+        "Claude reports a usage limit was reached.";
+    return {
+      code, message: notice + (succeeded ? " An assessment was returned." : " No assessment was returned.") +
+        (info.resetsAt === null ? "" : " CLI-reported reset: " +
+          new Date(info.resetsAt * 1000).toISOString() + "."),
+      resetsAt: info.resetsAt,
+    };
+  }
+
+  usageLimitWarning(): ClaudeWarning | undefined {
+    return this.limitWarning(this.systemSession, false);
+  }
+
+  failedFastModeWarning(): ClaudeWarning | undefined {
+    return this.fastFailureWarning;
+  }
+
+  private fastModeWarning(frame: Record<string, unknown>, succeeded: boolean): ClaudeWarning | undefined {
+    if (!this.fastMode || this.systemSession === undefined || frame.session_id !== this.systemSession) return;
+    const outcome = succeeded ? "An assessment was returned" : "No assessment was returned";
+    if (frame.fast_mode_state === "cooldown") return {
+      code: "fast_mode_cooldown", resetsAt: null,
+      message: "Fast mode hit its rate limit and is cooling down. " + outcome + "; " +
+        "fast execution is not verified.",
+    };
+    if (frame.fast_mode_state !== undefined && frame.fast_mode_state !== "off") return;
+    const reason = fastModeReasonSchema.safeParse(frame.fast_mode_disabled_reason);
+    const messages: Record<z.infer<typeof fastModeReasonSchema>, string> = {
+      free: "The account does not meet fast-mode eligibility requirements.",
+      preference: "Organization policy has disabled fast mode.",
+      extra_usage_disabled: "Usage credits are disabled for this account.",
+      network_error: "Claude could not check fast-mode availability.",
+      unknown: "Claude could not determine fast-mode availability.",
+      not_first_party: "The provider does not offer fast mode.",
+      disabled_by_env: "Fast mode is disabled by the environment or model region.",
+      model_not_allowed: "Fast mode is not allowed for the selected model.",
+      sdk_opt_in_required: "The CLI reports that fast mode was not opted into.",
+      pending: "The fast-mode availability check is pending.",
+    };
+    if (!reason.success && frame.fast_mode_state !== "off") return;
+    return {
+      code: "fast_mode_unavailable", resetsAt: null,
+      message: "Fast mode is unavailable. " + (reason.success ? messages[reason.data] :
+        "The CLI reports fast mode is off.") + " " + outcome + ".",
+    };
   }
 
   private observeAssistantError(frame: Record<string, unknown>): void {
@@ -250,11 +349,14 @@ export class NativeProtocol {
       session.data === this.systemSession;
     const cliPrecedingAssistantErrorState = this.precedingAssistantErrorState === "reported" &&
       !correlated ? "uncorrelated" : this.precedingAssistantErrorState;
+    const usageLimitWarning = this.limitWarning(frame.session_id, false);
     return {
       cliApiErrorStatus, cliApiErrorStatusState,
       cliPrecedingAssistantError: cliPrecedingAssistantErrorState === "reported" ?
         this.precedingAssistantError : null,
       cliPrecedingAssistantErrorState,
+      ...(usageLimitWarning === undefined ? {} : { usageLimitWarning }),
+      ...(this.fastFailureWarning === undefined ? {} : { fastModeWarning: this.fastFailureWarning }),
     };
   }
 
@@ -296,7 +398,9 @@ export class NativeProtocol {
       }
       return;
     }
-    if (frame.type === "system" && frame.subtype === "init") {
+    if (frame.type === "rate_limit_event") {
+      this.observeLimit(frame);
+    } else if (frame.type === "system" && frame.subtype === "init") {
       if (this.phase !== "inference" || this.initObserved) {
         throw new NativeProtocolError("Claude Code returned an unexpected session initialization.");
       }
@@ -351,6 +455,10 @@ export class NativeProtocol {
       // The CLI also uses subtype=success with is_error=true for API errors.
       // Recognize only the declaration; raw bodies and unknown subtypes never
       // enter diagnostics. A declared failure is never an assessment.
+      const correlatedResult = this.systemSession !== undefined && frame.session_id === this.systemSession;
+      const warningScope = !correlatedResult && this.usageLimitWarning() !== undefined ?
+        { suppressUsageLimitWarning: true } : {};
+      this.fastFailureWarning = this.fastModeWarning(frame, false);
       const declaredError = cliResultSubtypeSchema.safeParse(frame.subtype);
       if (frame.is_error === true && declaredError.success) {
         const evidence = this.errorEvidence(frame, declaredError.data);
@@ -360,24 +468,42 @@ export class NativeProtocol {
           ...(evidence.cliPrecedingAssistantError === null ? [] :
             [`cliPrecedingAssistantError=${evidence.cliPrecedingAssistantError}`]),
         ];
+        let message = `Claude Code reported an unsuccessful result (${declaredError.data}).`;
+        if (declaredError.data === "success" && correlatedResult) {
+          if (evidence.cliApiErrorStatus === 429) {
+            message = "Claude reported a rate limit. No assessment was returned.";
+          } else if (evidence.cliApiErrorStatus !== null) {
+            message = `Claude reported an API error (HTTP ${evidence.cliApiErrorStatus}). ` +
+              "No assessment was returned.";
+          } else if (evidence.cliPrecedingAssistantError === "rate_limit") {
+            message = "Claude reported a rate limit. No assessment was returned.";
+          } else if (evidence.cliPrecedingAssistantError === "billing_error") {
+            message = "Claude reported a billing error. No assessment was returned.";
+          }
+        }
         throw new NativeProtocolError(
-          `Claude Code reported an unsuccessful result (${declaredError.data}).` +
-            (summary.length === 0 ? "" : " " + summary.join(" ")),
+          message + (summary.length === 0 ? "" : " " + summary.join(" ")),
           "invalid_result",
-          { failureReason: "cli_error_result", cliResultSubtype: declaredError.data, ...evidence },
+          { failureReason: "cli_error_result", cliResultSubtype: declaredError.data, ...evidence,
+            ...warningScope },
         );
       }
       const result = resultSchema.safeParse(frame);
       if (!result.success) {
         throw new NativeProtocolError("Claude Code returned an invalid result envelope.",
-          "invalid_result", { failureReason: "invalid_result_shape", cliResultSubtype: null });
+          "invalid_result", { failureReason: "invalid_result_shape", cliResultSubtype: null,
+            ...warningScope });
       }
       const usage = modelUsageSchema.safeParse(result.data.modelUsage);
+      if (correlatedResult && this.limitInfo?.session === frame.session_id &&
+        this.limitInfo?.status === "rejected") this.limitInfo = undefined;
       const modelIds = usage.success ? Object.keys(usage.data) : [];
       this.result = {
         answer: result.data.result, modelIds,
         modelUsageStatus: modelIds.length > 0 ? "reported" :
           result.data.modelUsage !== undefined && !usage.success ? "invalid" : "unavailable",
+        warnings: [this.limitWarning(frame.session_id, true), this.fastModeWarning(frame, true)]
+          .filter((warning): warning is ClaudeWarning => warning !== undefined),
       };
       this.resultSession = this.session(frame.session_id);
       this.phase = "settings_after";
@@ -432,6 +558,8 @@ export class NativeProtocol {
       answer: this.result.answer,
       metadata: {
         requestedModel: this.model ?? null, requestedEffort: this.effort ?? null,
+        requestedFastMode: this.fastMode,
+        ...(this.result.warnings.length === 0 ? {} : { warnings: this.result.warnings }),
         cliReportedModelIds: this.result.modelIds, modelUsageStatus: this.result.modelUsageStatus,
         effectiveModelVerified: status === "verified", effectiveEffortVerified: status === "verified",
         settingsEvidence: {

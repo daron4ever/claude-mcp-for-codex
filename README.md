@@ -99,6 +99,117 @@ Or call the tool with:
 | `prompt` | Required nonblank text, at most 2,000,000 UTF-8 bytes. |
 | `model` | Optional Claude Code alias or model ID; overrides `CLAUDE_DEFAULT_MODEL`. If neither is supplied, Claude Code selects its runtime default. |
 | `effort` | Optional `low`, `medium`, `high`, `xhigh`, or `max`; overrides `CLAUDE_DEFAULT_EFFORT`. If neither is supplied, Claude Code selects the effort. |
+| `fast_mode` | Optional boolean; overrides `CLAUDE_OPUS_FAST_MODE`. Without a configured Opus preference it defaults to `false`. Requires an explicitly selected Opus model for fast speed. |
+
+### Optional Opus fast mode
+
+For an authorized paid fast-mode call, pass the option to the MCP tool:
+
+```json
+{
+  "prompt": "Assess the supplied source and report concrete findings concisely.",
+  "model": "opus",
+  "effort": "high",
+  "fast_mode": true
+}
+```
+
+The model selected by the tool argument or `CLAUDE_DEFAULT_MODEL` must be `opus`
+or a numeric versioned Opus ID such as `claude-opus-5-5`. Non-Opus models and
+an unspecified model are rejected before the CLI starts when `fast_mode` is
+`true`. The option does not select a model or lower effort. Passing `false`
+explicitly requests normal speed. When omitted, a configured Opus preference
+applies only to a selected Opus model; other or unspecified models stay at
+normal speed.
+
+To save the Opus preference across projects and sessions, add this to your
+user-scoped `~/.codex/config.toml`, merging into the existing Claude env table:
+
+```toml
+[mcp_servers.claude.env]
+CLAUDE_OPUS_FAST_MODE = "true"
+```
+
+Reload the Claude MCP connection after changing it. Subsequent selected-Opus
+calls use fast mode without a repeated per-call argument. `fast_mode: false`
+disables it for one call, and the next omitted argument uses the saved default
+again. Set the environment preference to `"false"` or remove it to turn off the
+default. This is an opt-in to additional usage-credit charges; the tool never
+writes this preference automatically. A project-scoped Claude env setting can
+override the user preference for that project.
+
+```text
+Before: tool request -> Claude CLI -> completed answer
+After:  tool request -> resolve per-call option or Opus preference
+                    -> resolved false -> CLI fastMode=false -> completed answer
+                    -> resolved true  -> selected Opus? -> CLI fastMode=true
+                                                        -> completed answer
+                                         other/unset -> error before CLI launch
+```
+
+For example, `model="fable", fast_mode=true` returns
+`Fast mode requires model="opus" or a versioned Claude Opus model ID, supplied as an argument or configured default.`
+The connection remains usable for a following valid request.
+
+Fast mode uses the existing Claude Code login. For subscription users it draws
+from separately billed usage credits, outside included subscription usage. The
+CLI version, selected Opus version, account access and organization policy
+determine availability. Unsupported models or accounts can refuse fast mode,
+and the CLI can fall back to standard speed. The wrapper does not retry or
+promise a speedup. See [Claude Code fast mode](https://code.claude.com/docs/en/fast-mode).
+
+Successful metadata includes `requestedFastMode`. It reports the setting passed
+to the CLI, not verified activation, billing, or latency. Model/effort verification
+flags do not verify fast mode. The wrapper passes `fastMode` together with
+`disableAllHooks` in the existing per-process `--settings` JSON and saves no
+global preference. A shell alias such as `cfast` does not affect this direct,
+shell-free launcher.
+
+### Usage-limit and fast-mode warnings
+
+The wrapper uses structured CLI signals, not text matching, to distinguish:
+
+| CLI report | Tool response |
+| --- | --- |
+| Rejected usage limit with `errorCode="credits_required"` and a failed result | Included usage is exhausted and usage credits are required; no assessment returned. |
+| Correlated `rate_limit` error or HTTP 429 | A rate limit was reported; no assessment returned. This does not identify which quota was exhausted. |
+| Correlated `billing_error` | A billing error was reported; no assessment returned. This alone does not prove exhausted credits. |
+| `allowed_warning` usage event and a successful result | Keep the assessment and add an approaching-usage-limit warning. |
+| Successful result with requested fast mode and terminal `fast_mode_state="cooldown"` | Keep the assessment and add a fast-mode rate-limit/cooldown warning. |
+| Successful result with requested fast mode and a terminal disabled reason | Keep the assessment and explain the allowlisted reason, such as usage credits being disabled. |
+| Failed call with a reported fast-mode availability state | No assessment returned; add a separate fast-mode warning without replacing the failure. |
+
+For example, the usage warning for a confirmed `credits_required` rejection says:
+
+```text
+Claude reports that included usage is exhausted and usage credits are required.
+No assessment was returned.
+```
+
+Warnings include a UTC reset time only when the CLI supplies a valid `resetsAt`
+timestamp. Unknown reset times remain `null`; the wrapper never estimates them.
+On success, optional `metadata.warnings` contains bounded `{code, message,
+resetsAt}` objects, also returned in separate MCP text blocks after the unchanged
+answer and metadata. On failure, optional `usageLimitWarning` appears in failure
+diagnostics; `fastModeWarning` similarly preserves a reported fast-mode
+availability notice on failed calls or later readback/closing failures. A failed
+call never reports that an assessment was returned. The primary failure message
+preserves the declared stopping condition, such as `error_max_turns`; preceding
+rate/billing observations do not replace it. The primary failure stays first;
+any usage observation is separately labeled, not presented as its cause.
+A still-active usage observation
+can accompany a timeout or local parsing failure, while a foreign terminal
+session cannot establish a current-call limit. A later `allowed` event or
+successful terminal result supersedes an earlier rejection. Warnings from
+unrelated sessions, account/payment fields and raw notification text are not
+returned. These are CLI observations, not provider attestation or billing proof.
+
+Claude Code can recover from a fast-mode limit by running at standard speed.
+The wrapper preserves such valid answers and adds no retries of its own. Some
+CLI versions emit an out-of-fast-credits notice only as free text; without a
+structured limit or availability signal, the wrapper cannot safely identify
+that reason and does not claim it. See the [structured CLI message reference](https://code.claude.com/docs/en/agent-sdk/typescript#sdkratelimitevent)
+and [fast-mode limits](https://code.claude.com/docs/en/fast-mode#handle-rate-limits).
 
 ## Optional project-scoped consultation skill
 
@@ -327,6 +438,7 @@ output schema. An illustrative `opus`/`high` call with complete evidence returns
   "metadata": {
     "requestedModel": "opus",
     "requestedEffort": "high",
+    "requestedFastMode": false,
     "cliReportedModelIds": ["claude-haiku-4-5-20251001", "claude-opus-5-5"],
     "modelUsageStatus": "reported",
     "effectiveModelVerified": true,
@@ -401,7 +513,8 @@ evidence or answer text. Extraction accepts at most 16 `claude-...` IDs of up to
 full settings, error payloads and unrelated CLI fields are never returned.
 
 Failures set `isError: true`. The first text block starts with the short error
-message, followed after CLI launch by a compact summary of phase, elapsed time,
+message, any separately labeled observations, then after CLI launch a compact
+summary of phase, elapsed time,
 observed response/retry events and exit/close/cleanup state. This keeps activity
 information near the beginning when a client collapses or truncates output.
 A second text block remains labeled
@@ -597,6 +710,7 @@ Normal consultation calls with no model/effort arguments use Opus 5.5 and medium
 | `CLAUDE_TIMEOUT_MS` | `120000` | Request timeout; integer from 1,000 to 1,200,000 milliseconds (20 minutes). |
 | `CLAUDE_DEFAULT_MODEL` | Unset | Optional model alias or ID used when the tool omits `model`. |
 | `CLAUDE_DEFAULT_EFFORT` | Unset | Optional `low`, `medium`, `high`, `xhigh`, or `max` used when the tool omits `effort`. |
+| `CLAUDE_OPUS_FAST_MODE` | Unset (off) | Optional `"true"` or `"false"` default for selected Opus calls; `fast_mode` overrides it. Other or unspecified models stay normal speed. |
 
 Set Codex's `tool_timeout_sec` longer than this timeout plus the two-second cleanup allowance. No `.env` file is loaded. For an existing login stored in a nonstandard Claude configuration directory, forward your existing `CLAUDE_CONFIG_DIR` through Codex's `env_vars`; the wrapper does not inspect that directory.
 
@@ -627,7 +741,7 @@ The wrapper spawns the executable directly with `shell: false` and passes the pr
 --strict-mcp-config --mcp-config '{"mcpServers":{}}'
 --disable-slash-commands --no-session-persistence
 --permission-mode default --setting-sources ""
---settings '{"disableAllHooks":true}'
+--settings '{"disableAllHooks":true,"fastMode":false}'
 ```
 
 The wrapper adds `--model <model>` and `--effort <effort>` only when their fields are supplied by tool arguments or configured defaults. It does not enforce a built-in model or effort fallback. Regular Claude user/project/local settings are disabled by the restricted launch; delegating to Claude defaults does not re-enable those settings. Invalid tool argument values are rejected before launch. Claude Code determines the effective model and effort, and may lower effort to a level supported by the model or allowed by organization policy; the wrapper checks CLI-applied answering-session settings as described above,

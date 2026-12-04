@@ -3,6 +3,7 @@ import test from "node:test";
 import { resolve } from "node:path";
 import { access } from "node:fs/promises";
 import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { ProgressNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
@@ -335,6 +336,8 @@ test("stdio MCP handshake, tool discovery, and full consultation flow", async (t
     ["low", "medium", "high", "xhigh", "max"]);
   assert.equal(tools[0].inputSchema.properties.model.default, undefined);
   assert.equal(tools[0].inputSchema.properties.effort.default, undefined);
+  assert.equal(tools[0].inputSchema.properties.fast_mode.type, "boolean");
+  assert.equal(tools[0].outputSchema.properties.metadata.properties.requestedFastMode.type, "boolean");
   assert.equal(tools[0].annotations.readOnlyHint, true);
   assert.equal(tools[0].annotations.destructiveHint, false);
   assert.equal(tools[0].annotations.openWorldHint, true);
@@ -358,6 +361,7 @@ test("stdio MCP handshake, tool discovery, and full consultation flow", async (t
   assert.deepEqual(result.structuredContent.metadata, {
     requestedModel: "claude-fable-5-1",
     requestedEffort: "xhigh",
+    requestedFastMode: false,
     cliReportedModelIds: [],
     modelUsageStatus: "unavailable",
     effectiveModelVerified: true,
@@ -366,6 +370,243 @@ test("stdio MCP handshake, tool discovery, and full consultation flow", async (t
   });
   assert.deepEqual(JSON.parse(result.content[1].text.split("\n").slice(1).join("\n")),
     result.structuredContent.metadata);
+});
+
+test("stdio MCP forwards Opus fast mode and preserves the default normal-speed path", async t => {
+  const { client } = await connect(t);
+  for (const fast_mode of [true, false, undefined]) {
+    const result = await client.callTool({ name: "ask_claude", arguments: {
+      prompt: JSON.stringify({ scenario: "inspect" }), model: "opus", effort: "high",
+      ...(fast_mode === undefined ? {} : { fast_mode }),
+    } });
+    assert.ok(!result.isError);
+    const inspected = JSON.parse(result.content[0].text);
+    const flag = name => inspected.args[inspected.args.indexOf(name) + 1];
+    assert.deepEqual(JSON.parse(flag("--settings")), {
+      disableAllHooks: true, fastMode: fast_mode ?? false,
+    });
+    assert.equal(flag("--model"), "opus");
+    assert.equal(flag("--effort"), "high");
+    assert.equal(result.structuredContent.metadata.requestedFastMode, fast_mode ?? false);
+    assert.deepEqual(JSON.parse(result.content[1].text.split("\n").slice(1).join("\n")),
+      result.structuredContent.metadata);
+  }
+});
+
+test("stdio MCP rejects non-Opus fast mode without starting Claude and remains reusable", async t => {
+  const { client, directory } = await connect(t);
+  const trace = resolve(directory, "must-not-exist");
+  for (const input of [{ model: "fable", fast_mode: true }, { fast_mode: true },
+    { model: "opus", fast_mode: "true" }]) {
+    const result = await client.callTool({ name: "ask_claude", arguments: {
+      prompt: JSON.stringify({ scenario: "inspect", trace }), ...input,
+    } });
+    assert.equal(result.isError, true);
+    assert.equal(result.structuredContent, undefined);
+    await assert.rejects(access(trace), { code: "ENOENT" });
+  }
+  const next = await client.callTool({ name: "ask_claude", arguments: {
+    prompt: "still usable", model: "opus", fast_mode: true,
+  } });
+  assert.ok(!next.isError);
+  assert.equal(next.content[0].text, "still usable");
+});
+
+test("stdio MCP usage exhaustion returns a clear warning and safe structured failure", async t => {
+  const { client } = await connect(t);
+  const result = await client.callTool({ name: "ask_claude", arguments: {
+    model: "opus", fast_mode: true,
+    prompt: JSON.stringify({ scenario: "progress", hang: true, frames: [
+      { type: "rate_limit_event", rate_limit_info: { status: "rejected",
+        errorCode: "credits_required", resetsAt: 2_000_000_000,
+        hasChargeableSavedPaymentMethod: "synthetic-sensitive" } },
+      { type: "assistant", parent_tool_use_id: null, error: "rate_limit",
+        message: { role: "assistant", content: [{ type: "text", text: "synthetic-sensitive" }] } },
+      { type: "result", subtype: "success", is_error: true, api_error_status: 429,
+        result: "synthetic-sensitive" },
+    ] }),
+  } });
+  assert.equal(result.isError, true);
+  assert.equal(result.structuredContent, undefined);
+  assert.match(result.content[0].text, /included usage is exhausted/);
+  assert.match(result.content[0].text, /No assessment was returned/);
+  const diagnostics = JSON.parse(result.content[1].text.split("\n").slice(1).join("\n"));
+  assert.equal(diagnostics.failureReason, "cli_error_result");
+  assert.equal(diagnostics.cliApiErrorStatus, 429);
+  assert.equal(diagnostics.usageLimitWarning.code, "usage_credits_required");
+  assert.equal(diagnostics.usageLimitWarning.resetsAt, 2_000_000_000);
+  assert.doesNotMatch(JSON.stringify(result), /synthetic-sensitive|PaymentMethod|session_id/);
+});
+
+test("stdio MCP does not attach usage warnings to an unrelated terminal session", async t => {
+  const { client } = await connect(t);
+  const result = await client.callTool({ name: "ask_claude", arguments: {
+    prompt: JSON.stringify({ scenario: "progress", hang: true, frames: [
+      { type: "rate_limit_event", rate_limit_info: { status: "rejected",
+        errorCode: "credits_required" } },
+      { type: "result", subtype: "success", is_error: true,
+        session_id: "synthetic-sensitive-other-session", api_error_status: 429,
+        result: "synthetic-sensitive" },
+    ] }),
+  } });
+  assert.equal(result.isError, true);
+  const diagnostics = JSON.parse(result.content[1].text.split("\n").slice(1).join("\n"));
+  assert.equal(diagnostics.usageLimitWarning, undefined);
+  assert.equal(diagnostics.cliApiErrorStatus, 429);
+  assert.doesNotMatch(result.content[0].text, /usage|credits|Claude reported a rate limit/);
+  assert.doesNotMatch(JSON.stringify(result), /synthetic-sensitive|suppressUsageLimitWarning/);
+});
+
+test("stdio MCP retains failed and post-result fast-mode notices without returning an assessment", async t => {
+  const { client } = await connect(t, { CLAUDE_TIMEOUT_MS: "1000" });
+  const failed = await client.callTool({ name: "ask_claude", arguments: {
+    model: "opus", fast_mode: true,
+    prompt: JSON.stringify({ scenario: "progress", hang: true, frames: [
+      { type: "result", subtype: "success", is_error: true,
+        api_error_status: 429, fast_mode_state: "cooldown" },
+    ] }),
+  } });
+  assert.equal(failed.isError, true);
+  assert.equal(failed.structuredContent, undefined);
+  assert.match(failed.content[0].text, /^Claude reported a rate limit/);
+  assert.match(failed.content[0].text, /\nClaude fast-mode warning:/);
+  const first = JSON.parse(failed.content[1].text.split("\n").slice(1).join("\n"));
+  assert.equal(first.fastModeWarning.code, "fast_mode_cooldown");
+  assert.match(first.fastModeWarning.message, /No assessment was returned/);
+  const timed = await client.callTool({ name: "ask_claude", arguments: {
+    model: "opus", fast_mode: true,
+    prompt: JSON.stringify({ scenario: "progress", delayMs: 0, fault: "after-hang",
+      fields: { fast_mode_state: "off", fast_mode_disabled_reason: "extra_usage_disabled" } }),
+  } });
+  assert.equal(timed.isError, true);
+  assert.equal(timed.structuredContent, undefined);
+  assert.match(timed.content[0].text, /^Claude request timed out/);
+  const second = JSON.parse(timed.content[1].text.split("\n").slice(1).join("\n"));
+  assert.equal(second.phase, "settings_after");
+  assert.equal(second.fastModeWarning.code, "fast_mode_unavailable");
+  assert.match(second.fastModeWarning.message, /No assessment was returned/);
+});
+
+test("stdio MCP preserves a validated usage observation alongside a local parse failure", async t => {
+  const { client } = await connect(t);
+  for (const terminal of [{ type: "result", subtype: "not_a_result", is_error: true },
+    { type: null }]) {
+    const result = await client.callTool({ name: "ask_claude", arguments: {
+      prompt: JSON.stringify({ scenario: "progress", hang: true, frames: [
+        { type: "rate_limit_event", rate_limit_info: { status: "rejected",
+          errorCode: "credits_required", resetsAt: 2_000_000_000 } }, terminal,
+      ] }),
+    } });
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /^Claude Code returned an invalid/);
+    assert.match(result.content[0].text, /\nClaude usage warning:/);
+    const diagnostics = JSON.parse(result.content[1].text.split("\n").slice(1).join("\n"));
+    assert.equal(diagnostics.usageLimitWarning.code, "usage_credits_required");
+    assert.equal(diagnostics.usageLimitWarning.resetsAt, 2_000_000_000);
+  }
+});
+
+test("stdio MCP persistent Opus preference applies across calls with explicit false override", async t => {
+  const { client } = await connect(t, { CLAUDE_OPUS_FAST_MODE: "true" });
+  for (const input of [{ model: "opus" }, { model: "fable" }, {},
+    { model: "opus", fast_mode: false }, { model: "opus" }]) {
+    const result = await client.callTool({ name: "ask_claude", arguments: {
+      prompt: JSON.stringify({ scenario: "inspect" }), ...input,
+    } });
+    assert.ok(!result.isError);
+    const inspected = JSON.parse(result.content[0].text);
+    const settings = JSON.parse(inspected.args[inspected.args.indexOf("--settings") + 1]);
+    const expected = input.fast_mode ?? (input.model === "opus");
+    assert.equal(settings.fastMode, expected);
+    assert.equal(result.structuredContent.metadata.requestedFastMode, expected);
+  }
+  const { client: configured } = await connect(t, {
+    CLAUDE_OPUS_FAST_MODE: "true", CLAUDE_DEFAULT_MODEL: "claude-opus-5-5",
+  });
+  const selected = await configured.callTool({ name: "ask_claude", arguments: { prompt: "hello" } });
+  assert.ok(!selected.isError);
+  assert.equal(selected.structuredContent.metadata.requestedModel, "claude-opus-5-5");
+  assert.equal(selected.structuredContent.metadata.requestedFastMode, true);
+});
+
+test("stdio MCP keeps a usage rejection through assistant text until a final outcome", async t => {
+  const { client } = await connect(t, { CLAUDE_TIMEOUT_MS: "1000" });
+  const result = await client.callTool({ name: "ask_claude", arguments: {
+    model: "opus",
+    prompt: JSON.stringify({ scenario: "progress", hang: true, frames: [
+      { type: "rate_limit_event", rate_limit_info: { status: "rejected",
+        errorCode: "credits_required", resetsAt: 2_000_000_000 } },
+      { type: "assistant", parent_tool_use_id: null, message: { role: "assistant",
+        model: "claude-opus-5-5", content: [{ type: "text", text: "intermediate text" }] } },
+    ] }),
+  } });
+  assert.equal(result.isError, true);
+  assert.equal(result.structuredContent, undefined);
+  assert.match(result.content[0].text, /^Claude request timed out/);
+  const d = JSON.parse(result.content[1].text.split("\n").slice(1).join("\n"));
+  assert.equal(d.failureCategory, "timeout");
+  assert.equal(d.phase, "inference");
+  assert.equal(d.usageLimitWarning.code, "usage_credits_required");
+  assert.equal(d.usageLimitWarning.resetsAt, 2_000_000_000);
+});
+
+test("stdio MCP preserves successful answers with usage or fast-mode fallback warnings", async t => {
+  const { client } = await connect(t);
+  for (const input of [
+    { fields: { fast_mode_state: "cooldown" }, code: "fast_mode_cooldown" },
+    { fields: { fast_mode_state: "off", fast_mode_disabled_reason: "extra_usage_disabled" },
+      code: "fast_mode_unavailable" },
+    { frames: [{ type: "rate_limit_event", rate_limit_info: { status: "allowed_warning" } }],
+      code: "usage_limit_warning" },
+  ]) {
+    const result = await client.callTool({ name: "ask_claude", arguments: {
+      model: "opus", fast_mode: true,
+      prompt: JSON.stringify({ scenario: "progress", delayMs: 0,
+        fields: input.fields, frames: input.frames }),
+    } });
+    assert.ok(!result.isError);
+    assert.equal(result.content[0].text, "progress answer");
+    assert.equal(result.structuredContent.answer, "progress answer");
+    assert.equal(result.structuredContent.metadata.warnings[0].code, input.code);
+    assert.match(result.content[2].text, /^Claude warning:/);
+    assert.match(result.content[2].text, /An assessment was returned/);
+  }
+});
+
+test("stdio MCP reports an observed usage limit on timeout and isolates concurrent calls", async t => {
+  const { client } = await connect(t, { CLAUDE_TIMEOUT_MS: "1000" });
+  const [limited, normal] = await Promise.all([
+    client.callTool({ name: "ask_claude", arguments: {
+      prompt: JSON.stringify({ scenario: "progress", hang: true, frames: [
+        { type: "rate_limit_event", rate_limit_info: { status: "rejected" } },
+      ] }),
+    } }),
+    client.callTool({ name: "ask_claude", arguments: { prompt: "normal answer" } }),
+  ]);
+  assert.ok(!normal.isError);
+  assert.equal(normal.content[0].text, "normal answer");
+  assert.equal(normal.structuredContent.metadata.warnings, undefined);
+  assert.equal(limited.isError, true);
+  assert.match(limited.content[0].text, /usage limit was reached/);
+  assert.match(limited.content[0].text, /Claude request timed out/);
+  const diagnostics = JSON.parse(limited.content[1].text.split("\n").slice(1).join("\n"));
+  assert.equal(diagnostics.failureCategory, "timeout");
+  assert.equal(diagnostics.usageLimitWarning.code, "usage_limit");
+  assert.equal(diagnostics.usageLimitWarning.resetsAt, null);
+});
+
+test("stdio MCP does not classify or export free-text credit notifications", async t => {
+  const { client } = await connect(t);
+  const result = await client.callTool({ name: "ask_claude", arguments: {
+    model: "opus", fast_mode: true,
+    prompt: JSON.stringify({ scenario: "progress", delayMs: 0, frames: [
+      { type: "system", subtype: "notification",
+        message: "Fast mode disabled - Out of usage credits synthetic-sensitive" },
+    ] }),
+  } });
+  assert.ok(!result.isError);
+  assert.equal(result.structuredContent.metadata.warnings, undefined);
+  assert.doesNotMatch(JSON.stringify(result), /synthetic-sensitive|Out of usage credits/);
 });
 
 for (const [name, configuration, defaultModel, defaultEffort] of [
@@ -437,6 +678,7 @@ test("aggregate usage and forged result settings cannot override session evidenc
     metadata: {
       requestedModel: "opus",
       requestedEffort: "high",
+      requestedFastMode: false,
       cliReportedModelIds: ["claude-opus-5", "claude-haiku-4-5-20251001"],
       modelUsageStatus: "reported",
       effectiveModelVerified: false,
@@ -477,6 +719,7 @@ test("missing and malformed model usage preserves valid answers without leaking 
     assert.deepEqual(result.structuredContent.metadata, {
       requestedModel: null,
       requestedEffort: null,
+      requestedFastMode: false,
       cliReportedModelIds: [],
       modelUsageStatus: status,
       effectiveModelVerified: true,
@@ -595,9 +838,25 @@ test("MCP failures report per-call deadlines and never return partial assessment
 });
 
 test("invalid configured defaults prevent MCP startup without exposing their values", async (t) => {
-  for (const field of ["CLAUDE_DEFAULT_MODEL", "CLAUDE_DEFAULT_EFFORT"]) {
+  for (const field of ["CLAUDE_DEFAULT_MODEL", "CLAUDE_DEFAULT_EFFORT", "CLAUDE_OPUS_FAST_MODE"]) {
     await assert.rejects(connect(t, { [field]: "synthetic-sensitive invalid value" }));
   }
+});
+
+test("startup guidance names the Opus preference without echoing its invalid value", async t => {
+  const child = spawn(process.execPath, [resolve("dist/index.js")], {
+    env: { CLAUDE_OPUS_FAST_MODE: "synthetic-sensitive" },
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  t.after(() => { if (child.exitCode === null) child.kill("SIGKILL"); });
+  let stderr = "";
+  child.stderr.on("data", data => { stderr += data; });
+  const code = await new Promise((resolve, reject) => {
+    child.once("error", reject); child.once("close", resolve);
+  });
+  assert.equal(code, 1);
+  assert.match(stderr, /CLAUDE_OPUS_FAST_MODE/);
+  assert.doesNotMatch(stderr, /synthetic-sensitive/);
 });
 
 test("MCP cancellation notification cleans up the CLI child", async (t) => {

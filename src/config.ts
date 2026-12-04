@@ -16,6 +16,8 @@ const configSchema = z.object({
     .default(120_000),
   CLAUDE_DEFAULT_MODEL: modelSchema.optional(),
   CLAUDE_DEFAULT_EFFORT: effortSchema.optional(),
+  CLAUDE_OPUS_FAST_MODE: z.enum(["true", "false"])
+    .transform(value => value === "true").optional(),
 });
 
 export interface Config {
@@ -23,6 +25,7 @@ export interface Config {
   timeoutMs: number;
   defaultModel?: string;
   defaultEffort?: z.infer<typeof effortSchema>;
+  defaultOpusFastMode?: boolean;
 }
 
 export function readConfig(env: NodeJS.ProcessEnv): Config {
@@ -31,13 +34,15 @@ export function readConfig(env: NodeJS.ProcessEnv): Config {
     CLAUDE_TIMEOUT_MS: env.CLAUDE_TIMEOUT_MS,
     CLAUDE_DEFAULT_MODEL: env.CLAUDE_DEFAULT_MODEL,
     CLAUDE_DEFAULT_EFFORT: env.CLAUDE_DEFAULT_EFFORT,
+    CLAUDE_OPUS_FAST_MODE: env.CLAUDE_OPUS_FAST_MODE,
   });
   if (!result.success) {
     throw new Error(
       "Invalid configuration. CLAUDE_BIN must be an executable name or path; " +
         "CLAUDE_TIMEOUT_MS must be an integer between 1000 and 1200000; " +
         "CLAUDE_DEFAULT_MODEL must be a model alias or ID; " +
-        "CLAUDE_DEFAULT_EFFORT must be low, medium, high, xhigh, or max.",
+        "CLAUDE_DEFAULT_EFFORT must be low, medium, high, xhigh, or max; " +
+        "CLAUDE_OPUS_FAST_MODE must be true or false.",
     );
   }
   return {
@@ -48,6 +53,9 @@ export function readConfig(env: NodeJS.ProcessEnv): Config {
     }),
     ...(result.data.CLAUDE_DEFAULT_EFFORT === undefined ? {} : {
       defaultEffort: result.data.CLAUDE_DEFAULT_EFFORT,
+    }),
+    ...(result.data.CLAUDE_OPUS_FAST_MODE === undefined ? {} : {
+      defaultOpusFastMode: result.data.CLAUDE_OPUS_FAST_MODE,
     }),
   };
 }

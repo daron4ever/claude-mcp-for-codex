@@ -97,7 +97,7 @@ function runPrompt() {
       for (const frame of request.frames ?? []) emit({ session_id: session, ...frame });
       ready();
       if (request.hang) hold();
-      else setTimeout(() => answer("progress answer", {}, true), request.delayMs ?? 1_300);
+      else setTimeout(() => answer("progress answer", request.fields ?? {}, true), request.delayMs ?? 1_300);
       break;
     case "output-hang":
       assistant("synthetic-sensitive partial answer");

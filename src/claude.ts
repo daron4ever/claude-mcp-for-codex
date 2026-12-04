@@ -25,6 +25,10 @@ export const inputSchema = z.object({
     .describe("Claude Code model alias or ID. Overrides the configured default when supplied."),
   effort: effortSchema.optional()
     .describe("Claude reasoning effort. Overrides the configured default when supplied."),
+  fast_mode: z.boolean().optional()
+    .describe("Opus-only fast mode. Overrides CLAUDE_OPUS_FAST_MODE; otherwise defaults to false. " +
+      "A configured default applies only to selected Opus models. Requires explicit approval " +
+      "for additional usage-credit charges. Requests fast mode, not verified activation."),
 });
 
 export type ClaudeInput = z.infer<typeof inputSchema>;
@@ -95,6 +99,14 @@ function invokeClaude(
   if (signal.aborted) return Promise.reject(new Error("Claude request cancelled."));
   const model = input.model ?? config.defaultModel;
   const effort = input.effort ?? config.defaultEffort;
+  const opusSelected = model !== undefined && /^(?:opus|claude-opus-\d+(?:-\d+)*)$/.test(model);
+  const fastMode = input.fast_mode ?? (config.defaultOpusFastMode === true && opusSelected);
+  if (fastMode && !opusSelected) {
+    return Promise.reject(new Error(
+      'Fast mode requires model="opus" or a versioned Claude Opus model ID, ' +
+      "supplied as an argument or configured default.",
+    ));
+  }
 
   return new Promise((resolve, reject) => {
     const startedAt = performance.now();
@@ -108,7 +120,7 @@ function invokeClaude(
         "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
         "--disable-slash-commands", "--no-session-persistence",
         "--permission-mode", "default", "--setting-sources", "",
-        "--settings", '{"disableAllHooks":true}',
+        "--settings", JSON.stringify({ disableAllHooks: true, fastMode }),
       ],
       { shell: false, detached: true, stdio: ["pipe", "pipe", "pipe"],
         env: childEnvironment() },
@@ -139,7 +151,7 @@ function invokeClaude(
       if (!failure && !settled) child.stdin.write(JSON.stringify(frame) + "\n", "utf8");
     }, () => {
       if (!failure && !settled) child.stdin.end();
-    });
+    }, fastMode);
 
     const progress = (): ClaudeProgress => {
       const now = performance.now();
@@ -172,6 +184,9 @@ function invokeClaude(
     // Freeze the initial boundary before cleanup changes process state.
     const recordFailure = (failureCategory: FailureCategory, details?: ResultFailureDetails): void => {
       if (failureSnapshot !== undefined) return;
+      const usageLimitWarning = details?.usageLimitWarning ??
+        (details?.suppressUsageLimitWarning === true ? undefined : protocol.usageLimitWarning());
+      const fastModeWarning = details?.fastModeWarning ?? protocol.failedFastModeWarning();
       failureSnapshot = {
         failureCategory,
         failureReason: details?.failureReason ?? null,
@@ -180,6 +195,8 @@ function invokeClaude(
         cliApiErrorStatusState: details?.cliApiErrorStatusState ?? "not_applicable",
         cliPrecedingAssistantError: details?.cliPrecedingAssistantError ?? null,
         cliPrecedingAssistantErrorState: details?.cliPrecedingAssistantErrorState ?? "not_applicable",
+        ...(usageLimitWarning === undefined ? {} : { usageLimitWarning }),
+        ...(fastModeWarning === undefined ? {} : { fastModeWarning }),
         ...progress(),
         timeoutMs: config.timeoutMs,
         firstStdoutMs,
