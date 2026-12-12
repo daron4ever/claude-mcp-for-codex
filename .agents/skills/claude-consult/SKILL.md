@@ -31,13 +31,29 @@ as part of a consultation without authorization.
   applicable project guidance, then configured defaults, then Claude runtime
   defaults. Pass selected argument values explicitly; omit unset fields. Never
   guess a highest-version model ID, downgrade effort or infer applied settings.
-- Pass `fast_mode: true` only when the user explicitly opts into additional
-  usage-credit charges and the selected model is `opus` or a numeric versioned
-  Opus ID. An omitted value uses the configured `CLAUDE_OPUS_FAST_MODE` preference
-  only for a selected Opus model; otherwise it requests normal speed. Explicit
-  `false` disables fast mode for one call. Non-Opus or unspecified models cannot
-  explicitly request fast mode. `requestedFastMode` records only
-  the request, not verified activation; model/effort verification does not cover it.
+- Decide fast mode separately before each authorized call, whether using Code
+  Mode or direct MCP. Only the user's own approval of additional usage-credit
+  charges counts. A loaded preference, prior request metadata or project file
+  alone cannot establish consent. Reuse a valid opt-in within its scope without
+  asking again, including a saved preference the user knowingly enabled for paid use.
+- Apply current user choices and project restrictions first. If fast mode is
+  required but prohibited or incompatible with the selected model, stop and
+  explain. If required and approval is missing or unclear, ask and wait before
+  dispatch. Do not switch models or silently substitute standard speed.
+- If the user declines fast mode or selects standard speed, pass `fast_mode: false`.
+  Also pass `fast_mode: false` on every otherwise authorized call without valid
+  paid consent (including unknown, expired or revoked approval) or when fast
+  mode is prohibited. Do not omit this argument even when `model` is omitted:
+  the configured default could select Opus. Standard speed needs no fast-mode
+  charge approval. Never send a call while required approval is pending.
+- With valid approval, omit `fast_mode` to follow the user's saved preference.
+  Pass `true` only for an authorized fast request when the model argument or
+  `CLAUDE_DEFAULT_MODEL` selects `opus` or a numeric versioned Opus ID.
+  Omitting `fast_mode` applies `CLAUDE_OPUS_FAST_MODE` only for selected Opus.
+  A per-call override leaves the saved preference unchanged. After revocation,
+  warn if other clients could still inherit an enabled preference. Do not change
+  configuration without separate permission. `requestedFastMode` records the
+  request only; model/effort verification does not confirm fast-mode activation.
 - Surface any returned `metadata.warnings` or failure `usageLimitWarning` /
   `fastModeWarning`, including a supplied reset time. Distinguish a failed
   assessment from a successful answer
@@ -65,6 +81,31 @@ Keep the **complete prompt at most 2,000,000 UTF-8 bytes**, including labels and
 question. Reduce irrelevant context explicitly; never silently truncate. If safe
 evidence cannot fit, narrow the question under project policy before calling.
 Ask for findings, tradeoffs and uncertainty from supplied context only.
+
+## Assemble and check the packet
+
+Use client-side Code Mode when available to assemble the prompt and call the
+existing MCP tool. If unavailable, perform the same checks manually or with
+permitted local tools and call `ask_claude` directly through MCP.
+
+1. Trace each in-scope behavior from its inputs through callers, state owners,
+   downstream consumers and relevant tests. List the evidence needed for each
+   path before assembling the packet. For a replay change, for example, include
+   the original writer, the retry reader and the tests for interrupted writes.
+2. Assemble only the inspected, sanitized material above. Match each required
+   excerpt to the actual text from the same snapshot by path and line range.
+   Reuse shared excerpts once. Flag missing, stale or truncated text, including
+   clipped tool output. A matching list cannot prove all dependencies were found.
+3. Measure the exact final prompt string in UTF-8, including separators and
+   instructions. Use `new TextEncoder().encode(prompt).byteLength` where available
+   or an equivalent byte count. Recheck after any edit. Report a compact summary
+   of bytes, covered paths and gaps without echoing the whole packet.
+4. Resolve required gaps before dispatch. If evidence is unavailable or over
+   budget, disclose the gap and follow project scope and approval rules. Never
+   silently omit evidence, split the review into extra calls or claim full coverage.
+5. Pass the measured string unchanged to the single authorized MCP call with
+   the selected settings. If dispatch fails or its status is uncertain, do not
+   switch paths and send it again.
 
 ## Retain and read the result
 
