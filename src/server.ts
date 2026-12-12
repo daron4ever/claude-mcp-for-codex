@@ -1,5 +1,5 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { ClaudeExecutionError, ClaudeRunner, inputSchema, outputSchema } from "./claude.js";
+import { ClaudeExecutionError, ClaudeRunner, fastModeGuidance, inputSchema, outputSchema } from "./claude.js";
 import type { Config } from "./config.js";
 import { progressMessage } from "./progress.js";
 
@@ -20,8 +20,10 @@ export function createServer(config: Config): {
         "Claude receives only the supplied prompt and cannot use tools. " +
         "For reviews, return findings and recommendations; Codex handles code changes. " +
         "Pass model/effort from applicable AGENTS.md guidance to override configured defaults. " +
-        "Fast mode is an Opus-only opt-in that may incur additional usage-credit charges. " +
-        "Fast mode metadata records the request, not verified activation. " +
+        "Configured Opus fast-mode preference: " +
+        (config.defaultOpusFastMode === true ? "enabled. " :
+          config.defaultOpusFastMode === false ? "disabled. " : "unset (off). ") +
+        "Discovery does not identify who set the preference. " + fastModeGuidance + " " +
         "Successful calls include requested settings, aggregate model IDs and " +
         "answer-correlated CLI-applied settings evidence. Verification flags cover " +
         "only CLI-applied session settings, not provider attestation or reasoning allocation. " +

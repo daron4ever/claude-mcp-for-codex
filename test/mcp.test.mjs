@@ -506,6 +506,29 @@ test("stdio MCP preserves a validated usage observation alongside a local parse 
   }
 });
 
+test("stdio MCP advertises the configured Opus fast preference before a call", async t => {
+  for (const [value, expected] of [["true", "enabled"], ["false", "disabled"],
+    [undefined, "unset (off)"]]) {
+    const configuration = value === undefined ? {} : { CLAUDE_OPUS_FAST_MODE: value };
+    const { client } = await connect(t, configuration);
+    const { tools } = await client.listTools();
+    const tool = tools.find(item => item.name === "ask_claude");
+    const advertised = /Configured Opus fast-mode preference: ([^.]+)\./.exec(tool.description);
+    assert.equal(advertised?.[1], expected);
+    for (const guidance of [tool.description, tool.inputSchema.properties.fast_mode.description]) {
+      assert.match(guidance, /without valid paid opt-in[^.]*fast_mode: false/i);
+      assert.match(guidance, /even when the model is omitted/i);
+    }
+    // A schema default would replace omission and prevent the saved preference from applying.
+    assert.equal(tool.inputSchema.properties.fast_mode.default, undefined);
+    const result = await client.callTool({ name: "ask_claude", arguments: {
+      prompt: JSON.stringify({ scenario: "inspect" }), model: "opus",
+    } });
+    assert.ok(!result.isError);
+    assert.equal(result.structuredContent.metadata.requestedFastMode, expected === "enabled");
+  }
+});
+
 test("stdio MCP persistent Opus preference applies across calls with explicit false override", async t => {
   const { client } = await connect(t, { CLAUDE_OPUS_FAST_MODE: "true" });
   for (const input of [{ model: "opus" }, { model: "fable" }, {},
@@ -523,10 +546,18 @@ test("stdio MCP persistent Opus preference applies across calls with explicit fa
   const { client: configured } = await connect(t, {
     CLAUDE_OPUS_FAST_MODE: "true", CLAUDE_DEFAULT_MODEL: "claude-opus-5-5",
   });
-  const selected = await configured.callTool({ name: "ask_claude", arguments: { prompt: "hello" } });
-  assert.ok(!selected.isError);
-  assert.equal(selected.structuredContent.metadata.requestedModel, "claude-opus-5-5");
-  assert.equal(selected.structuredContent.metadata.requestedFastMode, true);
+  // A client without paid approval must override even an implicit Opus selection.
+  for (const [input, expected] of [[{}, true], [{ fast_mode: false }, false],
+    [{ fast_mode: false }, false], [{ model: "fable" }, false], [{}, true]]) {
+    const selected = await configured.callTool({ name: "ask_claude", arguments: {
+      prompt: JSON.stringify({ scenario: "inspect" }), ...input,
+    } });
+    assert.ok(!selected.isError);
+    const { args } = JSON.parse(selected.content[0].text);
+    assert.equal(JSON.parse(args[args.indexOf("--settings") + 1]).fastMode, expected);
+    assert.equal(selected.structuredContent.metadata.requestedModel, input.model ?? "claude-opus-5-5");
+    assert.equal(selected.structuredContent.metadata.requestedFastMode, expected);
+  }
 });
 
 test("stdio MCP keeps a usage rejection through assistant text until a final outcome", async t => {

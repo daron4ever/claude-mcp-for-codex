@@ -10,6 +10,17 @@ import {
 import { ProgressReporter, type ClaudeProgress, type ProgressObserver } from "./progress.js";
 export { outputSchema, type ClaudeResult } from "./native-protocol.js";
 
+export const fastModeGuidance =
+  "Fast mode is Opus-only. Omitting fast_mode uses the loaded preference when the model " +
+  "argument or configured default selects Opus. Configuration alone does not prove user approval. " +
+  "Reuse valid user approval for additional usage-credit charges within its scope, including " +
+  "a user-enabled saved preference. Honor standard-speed choices, revocation and project rules. " +
+  "If fast mode is required, stop if prohibited or ask and wait if consent is unclear. " +
+  "Without valid paid opt-in, when fast mode is prohibited or when standard speed is chosen, " +
+  "pass fast_mode: false " +
+  "on every permitted call, even when the model is omitted. Standard speed needs " +
+  "no fast-mode charge approval. The request does not verify activation.";
+
 export const inputSchema = z.object({
   prompt: z
     .string()
@@ -26,9 +37,7 @@ export const inputSchema = z.object({
   effort: effortSchema.optional()
     .describe("Claude reasoning effort. Overrides the configured default when supplied."),
   fast_mode: z.boolean().optional()
-    .describe("Opus-only fast mode. Overrides CLAUDE_OPUS_FAST_MODE; otherwise defaults to false. " +
-      "A configured default applies only to selected Opus models. Requires explicit approval " +
-      "for additional usage-credit charges. Requests fast mode, not verified activation."),
+    .describe(fastModeGuidance),
 });
 
 export type ClaudeInput = z.infer<typeof inputSchema>;

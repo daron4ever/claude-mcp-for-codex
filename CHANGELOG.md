@@ -2,6 +2,10 @@
 
 ## 0.1.0 - Unreleased
 
+- Report the loaded Opus fast-mode preference separately from user consent.
+  Document when to reuse approval and when to send explicit `fast_mode: false`,
+  including calls that use the default model. Runtime defaults are unchanged.
+
 - Add optional per-call `fast_mode` for explicitly selected Opus models, off by default; preserve isolation and model/effort settings, reject non-Opus fast requests before launch, and report the requested mode without claiming verified activation or speed. Document separate usage-credit billing.
 
 - Support a persistent Opus-only fast-mode default through `CLAUDE_OPUS_FAST_MODE`, with explicit per-call overrides and normal speed for other or unspecified models.

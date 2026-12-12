@@ -99,7 +99,7 @@ Or call the tool with:
 | `prompt` | Required nonblank text, at most 2,000,000 UTF-8 bytes. |
 | `model` | Optional Claude Code alias or model ID; overrides `CLAUDE_DEFAULT_MODEL`. If neither is supplied, Claude Code selects its runtime default. |
 | `effort` | Optional `low`, `medium`, `high`, `xhigh`, or `max`; overrides `CLAUDE_DEFAULT_EFFORT`. If neither is supplied, Claude Code selects the effort. |
-| `fast_mode` | Optional boolean; overrides `CLAUDE_OPUS_FAST_MODE`. Without a configured Opus preference it defaults to `false`. Requires an explicitly selected Opus model for fast speed. |
+| `fast_mode` | Optional boolean; overrides `CLAUDE_OPUS_FAST_MODE`. Without a configured Opus preference it defaults to `false`. Fast mode requires the model argument or `CLAUDE_DEFAULT_MODEL` to select Opus. |
 
 ### Optional Opus fast mode
 
@@ -137,6 +137,28 @@ again. Set the environment preference to `"false"` or remove it to turn off the
 default. This is an opt-in to additional usage-credit charges; the tool never
 writes this preference automatically. A project-scoped Claude env setting can
 override the user preference for that project.
+
+Tool discovery reports the loaded preference as `enabled`, `disabled` or
+`unset (off)`. It cannot tell who set it or whether the user agreed to pay.
+A project setting or forwarded environment variable can also enable it.
+The client checks consent before each call. The server applies the arguments
+and configuration without inspecting the conversation.
+
+- Reuse a valid user opt-in within its scope, including a preference the user
+  knowingly enabled for paid use. Omit `fast_mode` to follow that preference.
+  Use `true` only for an authorized fast request with Opus selected.
+- If fast mode is required and approval is unclear, ask and wait before calling.
+  If policy forbids it, explain the restriction. Never silently substitute
+  standard speed when the user requires fast mode.
+- For an authorized standard call, pass `fast_mode: false` every time. This
+  includes a standard-speed choice, missing or expired consent, revocation
+  and policy restrictions. Do this even if `model` is omitted, because the
+  configured default may select Opus. No fast-mode charge approval is needed.
+
+A per-call override leaves the saved preference intact. After revocation,
+other clients that omit the argument may still request fast mode until the
+preference is disabled and their connections reloaded. Consultation and
+account changes require their own authorization.
 
 ```text
 Before: tool request -> Claude CLI -> completed answer
